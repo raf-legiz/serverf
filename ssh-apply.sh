@@ -5,18 +5,20 @@
 #   --dry-run  показать изменения, ничего не записывая
 #   --yes      не спрашивать подтверждение
 #   --force    не проверять наличие ключей у пользователей
+#   --plain    обычный текстовый режим без графической оболочки
 #   Пустое значение или «-» при вводе: директиву не трогать.
 
 PORT=""; AUTH=""; ROOT=""; PASS=""; LOG=""; X11=""; USERS=""; GOT=0
 
 FILE=/etc/ssh/sshd_config
 SSHD="${SSHD:-$(command -v sshd || echo /usr/sbin/sshd)}"
-DRY=0; YES=0; FORCE=0
+DRY=0; YES=0; FORCE=0; PLAIN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY=1 ;;
         --yes|-y) YES=1 ;;
         --force) FORCE=1 ;;
+        --plain) PLAIN=1 ;;
         --file) shift; FILE="${1:-}" ;;
         *) echo "Неизвестный параметр: $1"; exit 2 ;;
     esac
@@ -27,13 +29,19 @@ if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m'
 else G=""; Y=""; R=""; B=""; N=""; fi
 
 DONE=(); SAME=(); WARN=(); FAIL=(); BAK=""
-r_done() { DONE+=("$1"); }
-r_same() { SAME+=("$1"); }
-r_warn() { WARN+=("$1"); }
-r_fail() { FAIL+=("$1"); }
+log_add() { LOG_L+=("$1|$2"); [ "$TUI_ACTIVE" -eq 1 ] && draw_bottom; }
+r_done() { DONE+=("$1"); log_add G "[СДЕЛАНО] $1"; }
+r_same() { SAME+=("$1"); log_add N "[БЕЗ ИЗМЕНЕНИЙ] $1"; }
+r_warn() { WARN+=("$1"); log_add Y "[ВНИМАНИЕ] $1"; }
+r_fail() { FAIL+=("$1"); log_add R "[НЕ СДЕЛАНО] $1"; }
 
 finish() {
     local m
+    if [ "$TUI_ACTIVE" -eq 1 ]; then
+        log_add B "Итого: сделано ${#DONE[@]}, без изменений ${#SAME[@]}, предупреждений ${#WARN[@]}, не сделано ${#FAIL[@]}"
+        footer "Готово. Нажмите Enter, чтобы выйти: полный отчёт останется в терминале"
+        read -r _ </dev/tty; tui_off
+    fi
     echo; echo "${B}=============== ОТЧЁТ ===============${N}"
     for m in "${DONE[@]}"; do echo "${G}[СДЕЛАНО]${N}       $m"; done
     for m in "${SAME[@]}"; do echo "[БЕЗ ИЗМЕНЕНИЙ] $m"; done
@@ -51,6 +59,101 @@ rollback() {
     if cp -a "$BAK" "$FILE" && reload_ssh; then r_warn "Выполнен автоматический откат к $BAK"
     else r_fail "Автоматический откат не удался, восстановите $BAK вручную"; fi
 }
+
+# ---------- Графическая оболочка (терминальный интерфейс) ----------
+# Слева: логотип и описание. Справа сверху: ввод кода. Справа снизу: отчёт.
+WI="  "; TUI_ACTIVE=0; LOG_L=(); PANEL=(); ANS_L=(); PASTED=(); TOP_TITLE=""
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;; *) export LC_ALL=C.UTF-8 ;; esac
+
+at() { printf '\e[%d;%dH' "$1" "$2"; }
+set_color() { case "$1" in G) printf '\e[32m' ;; Y) printf '\e[33m' ;; R) printf '\e[31m' ;; B) printf '\e[1m' ;; C) printf '\e[36m' ;; D) printf '\e[2m' ;; *) printf '\e[0m' ;; esac; }
+
+# Перенос текста по словам: результат в массиве WR.
+wrap_to() {
+    local w="$1" line="" word; local -a words
+    WR=(); read -ra words <<<"$2"
+    for word in "${words[@]}"; do
+        while [ "${#word}" -gt "$w" ]; do
+            [ -n "$line" ] && { WR+=("$line"); line=""; }
+            WR+=("${word:0:w}"); word="${word:w}"
+        done
+        if [ -z "$line" ]; then line="$word"
+        elif [ $((${#line} + 1 + ${#word})) -le "$w" ]; then line="$line $word"
+        else WR+=("$line"); line="$WI$word"; fi
+    done
+    [ -n "$line" ] && WR+=("$line")
+    [ "${#WR[@]}" -eq 0 ] && WR=("")
+}
+
+# draw_panel СТРОКА СТОЛБЕЦ ШИРИНА ВЫСОТА "Заголовок" head|tail (содержимое: массив PANEL, строки вида "Цвет|текст")
+draw_panel() {
+    local r=$1 c=$2 w=$3 h=$4 title=$5 mode=$6 inner=$(($3 - 4)) ih=$(($4 - 2))
+    local i d s e txt col pad start; local -a VL=()
+    [ "${#title}" -gt $((w - 6)) ] && title="${title:0:$((w - 6))}"
+    d=$((w - 5 - ${#title})); s=$(printf '%*s' "$d" "")
+    printf '\e[36m'; at "$r" "$c"; printf '┌─ %s %s┐' "$title" "${s// /─}"
+    s=$(printf '%*s' $((w - 2)) ""); at $((r + h - 1)) "$c"; printf '└%s┘\e[0m' "${s// /─}"
+    for e in "${PANEL[@]}"; do
+        col=${e%%|*}; txt=${e#*|}
+        if [ "$col" = L ]; then VL+=("C|$txt"); continue; fi
+        wrap_to "$inner" "$txt"
+        for s in "${WR[@]}"; do VL+=("$col|$s"); done
+    done
+    start=0; [ "$mode" = tail ] && [ "${#VL[@]}" -gt "$ih" ] && start=$((${#VL[@]} - ih))
+    for ((i = 0; i < ih; i++)); do
+        e="${VL[$((start + i))]-}"; col=N; txt=""
+        [ -n "$e" ] && { col=${e%%|*}; txt=${e#*|}; }
+        pad=$((inner - ${#txt})); [ "$pad" -lt 0 ] && pad=0
+        at $((r + 1 + i)) "$c"; printf '\e[36m│\e[0m'
+        set_color "$col"; printf ' %s%*s \e[0m' "$txt" "$pad" ""; printf '\e[36m│\e[0m'
+    done
+}
+
+draw_left() {
+    PANEL=("L|    ▄█████████▄" "L|    ██  RAF  ██" "L|    ██  DOCS ██" "L|     ▀███████▀" "L|       ▀███▀" "N|" "B|SSH APPLY" "D|Применение настроек SSH" "N|"
+        "N|Принимает код из генератора, показывает, что изменится, и после подтверждения сам настраивает sshd." "N|"
+        "N|Перед записью делает резервную копию, проверяет конфиг (sshd -t), перезагружает службу и при сбое откатывается." "N|"
+        "D|Enter на пустой строке: закончить ввод." "D|Ctrl+C: выйти без изменений.")
+    WI=""; draw_panel 1 1 "$LW" $((TR - 1)) "RAF DOCS" head; WI="  "
+}
+draw_top() { draw_panel 1 $((LW + 1)) "$RW" "$TH" "$TOP_TITLE" tail; }
+draw_bottom() {
+    local save=("${PANEL[@]}"); PANEL=("${LOG_L[@]}")
+    draw_panel $((TH + 1)) $((LW + 1)) "$RW" "$BH" "Отчёт: что сделано" tail
+    PANEL=("${save[@]}")
+}
+footer() { printf '\e[?25l'; at "$TR" 1; printf '\e[2K\e[7m %s \e[0m' "$1"; }
+footer_prompt() {
+    local v; printf '\e[?25h'; at "$TR" 1; printf '\e[2K\e[7m %s \e[0m ' "$1"
+    IFS= read -r v </dev/tty || return 1
+    printf '\e[?25l'; printf -v "$2" '%s' "$v"
+}
+tui_off() {
+    if [ "$TUI_ACTIVE" -eq 1 ]; then stty echo </dev/tty 2>/dev/null; printf '\e[?25h\e[?1049l'; TUI_ACTIVE=0; fi
+}
+tui_start() {
+    [ "$PLAIN" -eq 0 ] && [ -t 1 ] && command -v tput >/dev/null 2>&1 || return 0
+    TC=$(tput cols 2>/dev/null); TR=$(tput lines 2>/dev/null)
+    [ "${TC:-0}" -ge 80 ] && [ "${TR:-0}" -ge 24 ] || return 0
+    LW=$((TC / 3)); [ "$LW" -gt 36 ] && LW=36; [ "$LW" -lt 28 ] && LW=28
+    RW=$((TC - LW)); TH=$(((TR - 1) * 45 / 100)); BH=$((TR - 1 - TH))
+    TUI_ACTIVE=1; printf '\e[?1049h\e[2J\e[?25l'
+    draw_left; TOP_TITLE="Код"; PANEL=(); draw_top; draw_bottom
+}
+tui_paste() {
+    local line
+    TOP_TITLE="Вставьте код из генератора"
+    PANEL=("D|Вставьте сюда все строки сразу: Port 45325, PermitRootLogin no и т. д." "D|Закончите пустой строкой. Сразу Enter: ввод по шагам."); draw_top
+    footer "Вставьте код, затем нажмите Enter на пустой строке"
+    stty -echo </dev/tty 2>/dev/null
+    while IFS= read -r line </dev/tty; do
+        [ -z "$line" ] && break
+        parse_line "$line"; PASTED+=("N|${line%$'\r'}"); PANEL=("${PASTED[@]}"); draw_top
+    done
+    stty echo </dev/tty 2>/dev/null
+}
+cleanup() { tui_off; [ -n "${WORK:-}" ] && rm -f "$WORK" "$WORK.new"; }
+trap cleanup EXIT; trap 'exit 130' INT TERM
 
 # ---------- Предварительные проверки ----------
 [ "$(id -u)" -eq 0 ] || { r_fail "Нужны права root: запустите через sudo"; finish; }
@@ -92,21 +195,30 @@ parse_line() {
 ask() {
     local var="$1" label="$2" def="$3" ans
     while true; do
-        read -r -p "$label [${def:-пусто}]: " ans </dev/tty || return 1
+        if [ "$TUI_ACTIVE" -eq 1 ]; then
+            TOP_TITLE="Пошаговый ввод"
+            PANEL=("${ANS_L[@]}" "N|" "C|$label" "D|По умолчанию: ${def:-пусто}. Enter: оставить, «-»: пропустить."); draw_top
+            footer_prompt "Значение" ans || return 1
+        else read -r -p "$label [${def:-пусто}]: " ans </dev/tty || return 1; fi
         [ -z "$ans" ] && ans="$def"
         [ "$ans" = "-" ] && ans=""
-        if [ -z "$ans" ] || valid "$var" "$ans"; then printf -v "$var" '%s' "$ans"; return 0; fi
-        echo "  Недопустимое значение, попробуйте ещё раз."
+        if [ -z "$ans" ] || valid "$var" "$ans"; then printf -v "$var" '%s' "$ans"; ANS_L+=("N|$var: ${ans:--}"); return 0; fi
+        if [ "$TUI_ACTIVE" -eq 1 ]; then log_add Y "Недопустимое значение для $var, введите снова"
+        else echo "  Недопустимое значение, попробуйте ещё раз."; fi
     done
 }
 
 if ! { : </dev/tty; } 2>/dev/null; then r_fail "Нужен интерактивный терминал для ввода данных"; finish; fi
-echo "${B}Вставьте конфигурацию из генератора${N} (строки вида Port 45325),"
-echo "затем пустую строку. Либо сразу нажмите Enter для ввода по шагам."
-while IFS= read -r line </dev/tty; do [ -z "$line" ] && break; parse_line "$line"; done
+tui_start
+if [ "$TUI_ACTIVE" -eq 1 ]; then tui_paste
+else
+    echo "${B}Вставьте конфигурацию из генератора${N} (все строки сразу, вида Port 45325),"
+    echo "затем пустую строку. Либо сразу нажмите Enter для ввода по шагам."
+    while IFS= read -r line </dev/tty; do [ -z "$line" ] && break; parse_line "$line"; done
+fi
 
 if [ "$GOT" -eq 0 ]; then
-    echo; echo "Пошаговый ввод. Enter: оставить значение в скобках, «-»: не трогать директиву."
+    [ "$TUI_ACTIVE" -eq 0 ] && { echo; echo "Пошаговый ввод. Enter: оставить значение в скобках, «-»: не трогать директиву."; }
     ask PORT  "Port, порт SSH (1-65535)" "45325" || finish
     ask AUTH  "AuthenticationMethods (publickey | publickey,password | publickey password | any)" "publickey" || finish
     ask ROOT  "PermitRootLogin (no | prohibit-password | forced-commands-only | yes)" "no" || finish
@@ -123,10 +235,14 @@ else
 fi
 [ -n "$PORT" ] && PORT=$((10#$PORT))
 
-echo; echo "${B}Будут применены значения:${N}"
-printf '  %-24s %s\n' Port "${PORT:--}" AuthenticationMethods "${AUTH:--}" PermitRootLogin "${ROOT:--}" \
-    PasswordAuthentication "${PASS:--}" LogLevel "${LOG:--}" X11Forwarding "${X11:--}" AllowUsers "${USERS:--}"
-echo
+SUM=("Port|${PORT:--}" "AuthenticationMethods|${AUTH:--}" "PermitRootLogin|${ROOT:--}" "PasswordAuthentication|${PASS:--}" "LogLevel|${LOG:--}" "X11Forwarding|${X11:--}" "AllowUsers|${USERS:--}")
+if [ "$TUI_ACTIVE" -eq 1 ]; then
+    PANEL=(); for p in "${SUM[@]}"; do PANEL+=("N|${p%%|*}: ${p#*|}"); done
+    TOP_TITLE="Будут применены значения"; draw_top
+else
+    echo; echo "${B}Будут применены значения:${N}"
+    for p in "${SUM[@]}"; do printf '  %-24s %s\n' "${p%%|*}" "${p#*|}"; done; echo
+fi
 
 # Защита от потери доступа: у разрешённых пользователей должны быть ключи.
 if [ -n "$USERS" ] && [ "$FORCE" -eq 0 ] && { [ "$PASS" = "no" ] || [ "$AUTH" = "publickey" ]; }; then
@@ -148,7 +264,7 @@ fi
 [ "${#FAIL[@]}" -gt 0 ] && finish
 
 # ---------- Поиск и замена директив ----------
-WORK=$(mktemp); trap 'rm -f "$WORK" "$WORK.new"' EXIT
+WORK=$(mktemp)
 cp "$FILE" "$WORK"
 
 # apply ИМЯ ЗНАЧЕНИЕ ОСТАВЛЯТЬ_ДУБЛИ(1/0)
@@ -248,7 +364,12 @@ verify() {
 if cmp -s "$FILE" "$WORK"; then
     r_same "Файл уже соответствует настройкам, записывать нечего"
 else
-    echo "${B}Изменения в $FILE:${N}"; diff -u "$FILE" "$WORK" | tail -n +3; echo
+    if [ "$TUI_ACTIVE" -eq 1 ]; then
+        PANEL=(); while IFS= read -r l; do
+            case "$l" in +*) k=G ;; -*) k=R ;; @@*) k=C ;; *) k=N ;; esac; PANEL+=("$k|$l")
+        done < <(diff -u "$FILE" "$WORK" | tail -n +3)
+        TOP_TITLE="Изменения в $FILE"; draw_top
+    else echo "${B}Изменения в $FILE:${N}"; diff -u "$FILE" "$WORK" | tail -n +3; echo; fi
     if err=$("$SSHD" -t -f "$WORK" 2>&1); then r_same "Проверка sshd -t: конфигурация корректна"
     else r_fail "sshd -t отклонил новую конфигурацию, файл не изменён: $err"; finish; fi
 
@@ -256,7 +377,8 @@ else
 
     if [ "$YES" -eq 0 ]; then
         ans=n
-        [ -r /dev/tty ] && read -r -p "Применить изменения? [y/N] " ans </dev/tty
+        if [ "$TUI_ACTIVE" -eq 1 ]; then footer_prompt "Применить изменения? [y/N]" ans
+        elif [ -r /dev/tty ]; then read -r -p "Применить изменения? [y/N] " ans </dev/tty; fi
         case "$ans" in y|Y|yes|да) ;; *) r_warn "Отменено пользователем: файл не изменён"; finish ;; esac
     fi
 
